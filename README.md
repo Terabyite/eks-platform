@@ -2,83 +2,138 @@
 
 A small but production-shaped Kubernetes platform on AWS, built from scratch with Terraform. It's a lab I can bring up, test, and destroy the same day, so the bill stays small.
 
-> **Status: in progress.** The network and the EKS cluster are written in Terraform. Argo CD, monitoring, the SLOs and a break-it test come next (see [Roadmap](#roadmap)). This README only describes what is built so far.
+> **Status: in progress.** The cluster, GitOps with Argo CD, my own app, Prometheus/Grafana and Datadog all work (first full run on 20 Dec 2026). The SLO alerts and a break-it test come next (see [Roadmap](#roadmap)).
 
 ## The problem
 
-Most DevOps job adverts I read ask for managed Kubernetes (EKS), infrastructure as code, GitOps and SLO-based alerting. I wanted to build all of that myself, end to end, rather than only read about it, and to keep it cheap enough to run on my own AWS account.
+Most DevOps job adverts I read ask for managed Kubernetes (EKS), infrastructure as code, GitOps and monitoring. I wanted to build all of that myself, end to end, and keep it cheap enough to run on my own AWS account.
 
-## What I built (so far)
+## What I built
 
-| File | What it does |
+| Part | What it does |
 |---|---|
-| `version.tf` | Pins the AWS provider (`~> 5.0`) and sets the region (`eu-west-1`, Ireland). |
-| `vpc.tf` | A VPC (`10.0.0.0/16`) across 2 availability zones, with a private and a public subnet in each and one shared NAT gateway. It uses the community `terraform-aws-modules/vpc` module. |
-| `eks.tf` | An EKS cluster (`udeh-lab`, Kubernetes 1.37) with a managed node group of **spot** instances (`t3.medium` / `t3a.medium`, 1 to 3 nodes). It uses `terraform-aws-modules/eks`. |
-| `output.tf` | Prints the cluster name and region, which `kubectl` needs to connect. |
+| `version.tf` | Pins the AWS and Helm providers and sets the region (`eu-west-1`, Ireland). |
+| `vpc.tf` | A VPC (`10.0.0.0/16`) across 2 availability zones: a private and a public subnet in each, and one shared NAT gateway. |
+| `eks.tf` | An EKS cluster (`udeh-lab`, Kubernetes 1.37) with a managed node group of **spot** instances (`t3.medium` / `t3a.medium`). |
+| `argocd.tf` | Installs Argo CD into the cluster with Helm, as part of `terraform apply`. |
+| `output.tf` | Prints the cluster name and region, which `kubectl` needs. |
+| `datadog/datadog-agent.yaml` | Tells the Datadog Operator to run the Datadog agent on every node. |
+| [platform-apps](https://github.com/Terabyite/platform-apps) | A second repo that Argo CD watches: my app (rates-api) and the monitoring stack. |
+| rates-api | A small FastAPI app I wrote: converts naira (sample rates), exposes `/metrics` for Prometheus and `/fail` for alert testing. Image: `mztawhale/rates-api:1.0` on Docker Hub, built for both Intel and ARM. |
 
 ```
-                Internet
-                    |
-        +-----------+-----------+
-        |  public subnets (x2)  |   load balancers, NAT gateway
-        +-----------+-----------+
-                    |  (one NAT gateway)
-        +-----------+-----------+
-        |  private subnets (x2) |   EKS worker nodes (spot)
-        +-----------------------+
-          EKS control plane (managed by AWS)
+ GitHub: platform-apps ──watched by──> Argo CD ──deploys──> rates-api, monitoring
+                                          |
+ Internet                                 |  (all inside the EKS cluster)
+    |                                     |
+ public subnets (x2)    NAT gateway, load balancers
+    |
+ private subnets (x2)   2 spot worker nodes
+    |
+ EKS control plane (managed by AWS)
 ```
+
+The two worker nodes landed in the two private subnets, one per zone (`10.0.1.x` and `10.0.2.x`):
+
+![kubectl shows 2 Ready nodes](docs/kubectl-nodes.png)
+
+### GitOps with Argo CD
+
+I don't run `kubectl apply` for my apps. I push YAML to the `platform-apps` repo, and Argo CD makes the cluster match it. Both apps are Healthy and Synced:
+
+![Argo CD with monitoring and rates-api](docs/argocd-apps.png)
+
+Each part runs in its own namespace (`argocd`, `monitoring`, `rates-api`):
+
+![kubectl get pods -A](docs/kubectl-pods.png)
+
+### Monitoring: Prometheus and Grafana
+
+kube-prometheus-stack (Prometheus, Grafana, Alertmanager) is installed by Argo CD from the community Helm chart:
+
+![Grafana cluster dashboard](docs/grafana-cluster.png)
+
+### Monitoring: Datadog
+
+The Datadog agent runs on both nodes, installed with the Datadog Operator. The API key lives in a Kubernetes secret, never in Git.
+
+![Datadog sees both nodes of udeh-lab](docs/datadog-nodes.png)
+
+A monitor alerts if the nodes' average CPU stays above 80% for 5 minutes:
+
+![Datadog CPU monitor](docs/datadog-monitor.png)
 
 ### Choices and why
 
-- **Worker nodes in private subnets.** They have no public IPs, and they reach the internet only through the NAT gateway.
-- **Subnet tags** (`kubernetes.io/role/elb` and `internal-elb`). These tell AWS which subnets to use when Kubernetes asks for a public or an internal load balancer.
-- **One NAT gateway, not one per zone.** A NAT gateway is billed per hour, so a lab doesn't need two. The trade-off is that if that zone goes down, the private subnets lose internet access. In production I'd use one per zone.
-- **Spot instances with two instance types.** Spot is much cheaper than on-demand. Allowing two similar types makes it less likely AWS has no spare capacity to give me.
-- **`enable_cluster_creator_admin_permissions`.** This gives the IAM identity that runs Terraform admin access to the cluster, so `kubectl` works straight after creation.
+- **Worker nodes in private subnets.** No public IPs; they reach the internet only through the NAT gateway.
+- **One NAT gateway, not one per zone.** It's billed per hour, so a lab doesn't need two. The trade-off: if that zone fails, the private subnets lose internet access. In production I'd use one per zone.
+- **Spot instances with two instance types.** Much cheaper than on-demand, and two types make it less likely AWS has no spare capacity.
+- **Two repos.** `eks-platform` builds the platform; `platform-apps` holds what runs on it. Changing an app never touches Terraform.
 
 ## How to run it
 
-You need an AWS account, plus the AWS CLI (configured with `aws configure`), Terraform and `kubectl`.
+You need an AWS account, plus the AWS CLI, Terraform, `kubectl` and Helm.
 
 ```bash
 git clone https://github.com/Terabyite/eks-platform.git
 cd eks-platform
-terraform init        # downloads the provider and modules
-terraform plan        # shows what will be created; nothing is built yet
-terraform apply       # builds it (takes about 15 minutes)
+terraform init
+terraform plan
+terraform apply          # about 15 to 20 minutes
 
 aws eks update-kubeconfig --name udeh-lab --region eu-west-1
-kubectl get nodes     # should list 2 nodes, Ready
+kubectl get nodes        # 2 nodes, Ready
 
-terraform destroy     # ALWAYS run this the same day
+# Argo CD password, then open https://localhost:8080 (user admin)
+kubectl -n argocd get secret argocd-initial-admin-secret \
+  -o jsonpath="{.data.password}" | base64 -d; echo
+kubectl -n argocd port-forward svc/argocd-server 8080:443
+
+# In another terminal, from the platform-apps repo
+kubectl apply -f argocd/monitoring-app.yaml
+kubectl apply -f argocd/rates-api-app.yaml
 ```
 
-> The EKS control plane and the NAT gateway are billed every hour they exist, even when nothing is running on them. Destroy the lab when you're done.
+Shutting down (always the same day):
+
+```bash
+kubectl delete datadogagent datadog
+helm uninstall datadog-operator
+kubectl -n argocd delete applications --all
+terraform destroy
+```
+
+> The EKS control plane and the NAT gateway are billed every hour they exist. Destroy the lab when you're done.
 
 ## What broke and how I fixed it
 
 | What happened | Cause | Fix |
 |---|---|---|
-| `terraform plan` failed: `"10.0.1102.0/24" is not a valid CIDR block` | A typo in `public_subnets`: an extra `1`. Each part of an IP address must be from 0 to 255, so `1102` is invalid. | Changed it to `10.0.102.0/24`. Terraform caught this at plan time, before anything was created in AWS. |
-
-<!-- Add a row every time something breaks: what you saw, why, and the fix. -->
+| `terraform plan`: `"10.0.1102.0/24" is not a valid CIDR block` | Typo in `public_subnets`. Each part of an IP address must be 0 to 255. | Changed it to `10.0.102.0/24`. Caught at plan time, before anything was built. |
+| Found in review before the first apply | `eks.tf` used `module.vpc.default_vpc_id` (AWS's default VPC) and `instance_type` (a key the module ignores). | Changed to `module.vpc.vpc_id` and `instance_types`. |
+| `docker build`: `open Dockerfile: no such file` | The Dockerfile and `requirements.txt` hadn't been created yet. | Created both in the app folder. |
+| Container started then: `/bin/sh: [: missing ]` | The `CMD` line wasn't valid JSON, so Docker ran it through the shell. | Rewrote it as `CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]`. |
+| `SyntaxError` and `ModuleNotFoundError` in `app.py` | A missing comma, and `fastpi` instead of `fastapi` in an import. | Fixed the typos and rebuilt the image (the image holds its own copy of the code). |
+| `kubectl`: `connection to localhost:8080 refused` | kubectl had no cluster selected. | `aws eks update-kubeconfig` for EKS; `orb start k8s` for local tests. |
+| `kubectl apply`: `no objects passed to apply` | `monitoring-app.yaml` was empty: never saved. | Wrote the file again and checked it with `cat` before applying. |
+| Argo CD: monitoring app Healthy but OutOfSync | The first sync of a big chart hadn't finished. | Waited; it synced by itself. |
+| `kubectl get pods` showed nothing | My app runs in the `rates-api` namespace, not `default`. | `kubectl get pods -n rates-api`, or `-A` for everything. |
 
 ## What it costs
 
-<!-- Fill in from your AWS bill (Billing > Bills) after your first full day: hours it ran, and the total in dollars. -->
-_To be filled in after the first full test run._
+<!-- Fill in from your AWS bill (Billing > Bills): hours it ran on 20 Dec, and the total in dollars. -->
+_To be filled in from the AWS bill for 20 Dec._
 
 ## Roadmap
 
 - [x] VPC and EKS cluster in Terraform
-- [ ] Argo CD installed with Terraform (Helm)
-- [ ] A sample app (Tradequora, a FastAPI service) deployed by Argo CD from a separate GitOps repo
-- [ ] Prometheus and Grafana (kube-prometheus-stack)
+- [x] Argo CD installed with Terraform (Helm)
+- [x] My own app (rates-api, FastAPI) deployed by Argo CD from a separate GitOps repo
+- [x] Prometheus and Grafana (kube-prometheus-stack)
+- [x] Datadog agent and a CPU monitor
 - [ ] Availability and latency SLOs with burn-rate alerts (Sloth)
 - [ ] CloudWatch Container Insights
-- [ ] Break-it test: break the app on purpose and record how fast the alert fired
+- [ ] Break-it test: break the app on purpose and record how fast the alert fires
 - [ ] Architecture diagram
 
 ## What I'd do next
